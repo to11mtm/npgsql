@@ -375,6 +375,50 @@ sealed class NpgsqlWriteBuffer : IDisposable
         WritePosition += TextEncoding.GetBytes(s, 0, s.Length, Buffer, WritePosition);
     }
 
+    // PROTOTYPE: memory/span counterparts of WriteString(string, ...) for SQL that doesn't live in a string.
+    public Task WriteString(ReadOnlyMemory<char> s, int byteLen, bool async, CancellationToken cancellationToken = default)
+    {
+        if (byteLen <= WriteSpaceLeft)
+        {
+            WriteString(s.Span);
+            return Task.CompletedTask;
+        }
+        return WriteStringLong(this, async, s, byteLen, cancellationToken);
+
+        static async Task WriteStringLong(NpgsqlWriteBuffer buffer, bool async, ReadOnlyMemory<char> s, int byteLen, CancellationToken cancellationToken)
+        {
+            Debug.Assert(byteLen > buffer.WriteSpaceLeft);
+            if (byteLen <= buffer.Size)
+            {
+                await buffer.Flush(async, cancellationToken).ConfigureAwait(false);
+                buffer.WriteString(s.Span);
+            }
+            else
+            {
+                var encoder = buffer._textEncoder;
+                encoder.Reset();
+                var data = s;
+                var minBufferSize = buffer.TextEncoding.GetMaxByteCount(1);
+
+                bool completed;
+                do
+                {
+                    if (buffer.WriteSpaceLeft < minBufferSize)
+                        await buffer.Flush(async, cancellationToken).ConfigureAwait(false);
+                    encoder.Convert(data.Span, buffer.Span, flush: true, out var charsUsed, out var bytesUsed, out completed);
+                    data = data.Slice(charsUsed);
+                    buffer.WritePosition += bytesUsed;
+                } while (!completed);
+            }
+        }
+    }
+
+    public void WriteString(ReadOnlySpan<char> s)
+    {
+        Debug.Assert(TextEncoding.GetByteCount(s) <= WriteSpaceLeft);
+        WritePosition += TextEncoding.GetBytes(s, Buffer.AsSpan(WritePosition));
+    }
+
     public void WriteBytes(ReadOnlySpan<byte> buf)
     {
         Debug.Assert(buf.Length <= WriteSpaceLeft);

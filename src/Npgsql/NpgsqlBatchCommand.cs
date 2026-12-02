@@ -123,7 +123,40 @@ public sealed class NpgsqlBatchCommand : DbBatchCommand
     /// The SQL as it will be sent to PostgreSQL, after any rewriting performed by Npgsql (e.g. named to positional parameter
     /// placeholders).
     /// </summary>
-    internal string? FinalCommandText { get; set; }
+    internal string? FinalCommandText
+    {
+        // PROTOTYPE: may be backed by memory (a slice of the owning command's pooled text buffer) instead of a string,
+        // in which case the string is only built if something reads it (logging, auto-prepare lookups, ...).
+        get => _finalCommandText ??= _finalCommandTextMemory.IsEmpty ? null : new string(_finalCommandTextMemory.Span);
+        set
+        {
+            _finalCommandText = value;
+            _finalCommandTextMemory = default;
+        }
+    }
+
+    string? _finalCommandText;
+    ReadOnlyMemory<char> _finalCommandTextMemory;
+
+    /// <summary>PROTOTYPE: the final SQL without forcing a string.</summary>
+    internal ReadOnlyMemory<char> FinalCommandTextMemory
+        => _finalCommandText is not null ? _finalCommandText.AsMemory() : _finalCommandTextMemory;
+
+    internal bool HasFinalCommandText => _finalCommandText is not null || !_finalCommandTextMemory.IsEmpty;
+
+    /// <summary>PROTOTYPE: sets the final SQL from memory that stays valid until the owning command's text changes.</summary>
+    internal void SetFinalCommandText(ReadOnlyMemory<char> text)
+    {
+        _finalCommandText = null;
+        _finalCommandTextMemory = text;
+    }
+
+    /// <summary>PROTOTYPE: drops a memory-backed final SQL (its buffer is about to be returned to the pool).</summary>
+    internal void ClearFinalCommandTextMemory()
+    {
+        if (_finalCommandText is null)
+            _finalCommandTextMemory = default;
+    }
 
     /// <summary>
     /// The list of parameters, ordered positionally, as it will be sent to PostgreSQL.

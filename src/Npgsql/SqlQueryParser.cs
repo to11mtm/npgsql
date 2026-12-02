@@ -62,7 +62,7 @@ sealed class SqlQueryParser
         bool standardConformingStrings = true,
         bool deriveParameters = false)
     {
-        string sql;
+        ReadOnlyMemory<char> sqlMemory;
         NpgsqlParameterCollection parameters;
         List<NpgsqlBatchCommand>? batchCommands;
 
@@ -71,7 +71,7 @@ sealed class SqlQueryParser
         {
             // Batching mode. We're processing only one batch - if we encounter a semicolon (legacy batching), that's an error.
             Debug.Assert(batchCommand is not null);
-            sql = batchCommand.CommandText;
+            sqlMemory = batchCommand.CommandText.AsMemory();
             parameters = batchCommand._parameters ?? EmptyParameters;
             batchCommands = null;
         }
@@ -79,11 +79,14 @@ sealed class SqlQueryParser
         {
             // Command mode. Semicolons (legacy batching) may occur.
             Debug.Assert(batchCommand is null);
-            sql = command.CommandText;
+            sqlMemory = command.CommandTextMemory;
             parameters = command._parameters ?? EmptyParameters;
             batchCommands = command.InternalBatchCommands;
             MoveToNextBatchCommand();
         }
+
+        // PROTOTYPE: parse from memory (a string or the command's pooled buffer) instead of requiring a string.
+        var sql = sqlMemory.Span;
 
         Debug.Assert(batchCommand is not null);
         Debug.Assert(parameters.PlaceholderType != PlaceholderType.Positional);
@@ -166,7 +169,7 @@ sealed class SqlQueryParser
             if (IsParamNameChar(ch))
             {
                 if (currCharOfs - 1 > currTokenBeg)
-                    _rewrittenSql.Append(sql, currTokenBeg, currCharOfs - 1 - currTokenBeg);
+                    _rewrittenSql.Append(sql.Slice(currTokenBeg, currCharOfs - 1 - currTokenBeg));
                 currTokenBeg = currCharOfs++ - 1;
                 goto NamedParam;
             }
@@ -182,7 +185,7 @@ sealed class SqlQueryParser
             lastChar = ch;
             if (currCharOfs >= end || !IsParamNameChar(ch = sql[currCharOfs]))
             {
-                var paramName = sql.Substring(currTokenBeg + 1, currCharOfs - (currTokenBeg + 1));
+                var paramName = sql.Slice(currTokenBeg + 1, currCharOfs - (currTokenBeg + 1)).ToString();
 
                 if (!_paramIndexMap.TryGetValue(paramName, out var index))
                 {
@@ -198,7 +201,7 @@ sealed class SqlQueryParser
                         {
                             // Parameter placeholder does not match a parameter on this command.
                             // Leave the text as it was in the SQL, it may not be a an actual placeholder
-                            _rewrittenSql.Append(sql, currTokenBeg, currCharOfs - currTokenBeg);
+                            _rewrittenSql.Append(sql.Slice(currTokenBeg, currCharOfs - currTokenBeg));
                             currTokenBeg = currCharOfs;
                             if (currCharOfs >= end)
                                 goto Finish;
@@ -371,8 +374,8 @@ sealed class SqlQueryParser
         goto Finish;
 
         DollarQuoted:
-        var tag = sql.AsSpan(dollarTagStart - 1, dollarTagEnd - dollarTagStart + 2);
-        var pos = sql.AsSpan(dollarTagEnd + 1).IndexOf(tag);
+        var tag = sql.Slice(dollarTagStart - 1, dollarTagEnd - dollarTagStart + 2);
+        var pos = sql.Slice(dollarTagEnd + 1).IndexOf(tag);
         if (pos == -1)
         {
             currCharOfs = end;
@@ -452,7 +455,7 @@ sealed class SqlQueryParser
         goto Finish;
 
         SemiColon:
-        _rewrittenSql.Append(sql, currTokenBeg, currCharOfs - currTokenBeg - 1);
+        _rewrittenSql.Append(sql.Slice(currTokenBeg, currCharOfs - currTokenBeg - 1));
         batchCommand.FinalCommandText = _rewrittenSql.ToString();
         while (currCharOfs < end)
         {
@@ -485,12 +488,20 @@ sealed class SqlQueryParser
         return;
 
         Finish:
-        _rewrittenSql.Append(sql, currTokenBeg, end - currTokenBeg);
         if (statementIndex is 0 && _paramIndexMap.Count is 0)
-            // Single statement, no parameters, no rewriting necessary
-            batchCommand.FinalCommandText = sql;
+        {
+            // Single statement, no parameters, no rewriting necessary.
+            // PROTOTYPE: the original appended the whole SQL to _rewrittenSql here and then discarded it (an O(n) copy, and the
+            // builder cached on the connector grows to the largest SQL it has ever seen). PROTO_NPGSQL_PARSE=1 skips that copy.
+            if (!System.Data.Common.Proto.ProtoSwitches.NpgsqlSkipParserCopy)
+                _rewrittenSql.Append(sql.Slice(currTokenBeg, end - currTokenBeg));
+            batchCommand.SetFinalCommandText(sqlMemory);
+        }
         else
+        {
+            _rewrittenSql.Append(sql.Slice(currTokenBeg, end - currTokenBeg));
             batchCommand.FinalCommandText = _rewrittenSql.ToString();
+        }
         if (batchCommands is not null && batchCommands.Count > statementIndex + 1)
             batchCommands.RemoveRange(statementIndex + 1, batchCommands.Count - (statementIndex + 1));
 
@@ -506,11 +517,19 @@ sealed class SqlQueryParser
             else
             {
                 batchCommand = new NpgsqlBatchCommand { _parameters = parameters };
-                batchCommand.CommandText = sql;
+                batchCommand.CommandText = SqlAsString(sqlMemory);
                 batchCommands.Add(batchCommand);
             }
         }
     }
+
+    // PROTOTYPE: the batch command's CommandText (user-facing; Npgsql itself sends FinalCommandText). Reuses the original
+    // string when the memory came from one; for span-set text it stays empty rather than building the string we're avoiding.
+    static string SqlAsString(ReadOnlyMemory<char> sql)
+        => System.Runtime.InteropServices.MemoryMarshal.TryGetString(sql, out var text, out var start, out var length)
+           && start == 0 && length == text.Length
+            ? text
+            : string.Empty;
 
     // Is ASCII letter comparison optimization https://github.com/dotnet/runtime/blob/60cfaec2e6cffeb9a006bec4b8908ffcf71ac5b4/src/libraries/System.Private.CoreLib/src/System/Char.cs#L236
 

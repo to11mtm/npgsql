@@ -105,14 +105,18 @@ partial class NpgsqlConnector
         }
     }
 
-    internal async Task WriteParse(string sql, byte[] asciiName, List<NpgsqlParameter> inputParameters, bool async, CancellationToken cancellationToken = default)
+    internal Task WriteParse(string sql, byte[] asciiName, List<NpgsqlParameter> inputParameters, bool async, CancellationToken cancellationToken = default)
+        => WriteParse(sql.AsMemory(), asciiName, inputParameters, async, cancellationToken);
+
+    // PROTOTYPE: takes memory so the SQL can come from a pooled buffer rather than a string.
+    internal async Task WriteParse(ReadOnlyMemory<char> sql, byte[] asciiName, List<NpgsqlParameter> inputParameters, bool async, CancellationToken cancellationToken = default)
     {
         NpgsqlWriteBuffer.AssertASCIIOnly(asciiName);
 
         int queryByteLen;
         try
         {
-            queryByteLen = TextEncoding.GetByteCount(sql);
+            queryByteLen = TextEncoding.GetByteCount(sql.Span);
         }
         catch (Exception e)
         {
