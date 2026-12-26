@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Data;
@@ -27,7 +28,7 @@ namespace Npgsql;
 /// </summary>
 // ReSharper disable once RedundantNameQualifier
 [System.ComponentModel.DesignerCategory("")]
-public class NpgsqlCommand : DbCommand, ICloneable, IComponent
+public class NpgsqlCommand : DbCommand, ICloneable, IComponent, System.Data.Common.Proto.IOwnedCommandText
 {
     #region Fields
 
@@ -42,7 +43,15 @@ public class NpgsqlCommand : DbCommand, ICloneable, IComponent
     /// </summary>
     NpgsqlConnector? _connectorPreparedOn;
 
-    string _commandText;
+    // PROTOTYPE (ownership transfer): the text is a string, memory handed over by the caller, or both once CommandText has
+    // been read. Both are null only after disposing a command whose owned text was never read.
+    string? _commandText;
+    IMemoryOwner<char>? _ownedText;
+    int _ownedTextLength;
+
+    // Owned text of a command that was disposed while its reader was still open. The SQL may still be on its way to the
+    // server then (sending runs in parallel with reading), so it's released when the reader has finished: see OnReaderClosed.
+    IMemoryOwner<char>? _ownedTextInUse;
     CommandBehavior _behavior;
     int? _timeout;
     internal NpgsqlParameterCollection? _parameters;
@@ -178,29 +187,119 @@ public class NpgsqlCommand : DbCommand, ICloneable, IComponent
     [Category("Data")]
     public override string CommandText
     {
-        get => _commandText;
+        get => _commandText ??= BuildCommandText();
         set
         {
             Debug.Assert(WrappingBatch is null);
 
-            switch (State)
-            {
-                case CommandState.Idle:
-                    break;
-                case CommandState.Disposed:
-                    ThrowHelper.ThrowObjectDisposedException(typeof(NpgsqlCommand).FullName);
-                    break;
-                case CommandState.InProgress:
-                default:
-                    ThrowHelper.ThrowInvalidOperationException("An open data reader exists for this command.");
-                    break;
-            }
+            ThrowIfNotIdleForTextChange();
 
+            // The old text is being replaced, so it's never turned into a string.
+            ReleaseOwnedText();
             _commandText = value ?? string.Empty;
 
             ResetPreparation();
             // TODO: Technically should do this also if the parameter list (or type) changes
         }
+    }
+
+    /// <summary>
+    /// PROTOTYPE of the proposed <c>DbCommand.SetCommandText(IMemoryOwner&lt;char&gt;, int)</c>. The command takes over
+    /// <paramref name="owner"/> without copying it: the SQL parser reads it and it's encoded straight into the write buffer.
+    /// It's disposed when the text is replaced or the command is disposed (once sending has finished). No
+    /// <see cref="string"/> is created unless <see cref="CommandText"/> is read.
+    /// </summary>
+    /// <param name="owner">The memory holding the text. Owned by this command from here on, even if this method throws.</param>
+    /// <param name="length">The number of characters of <paramref name="owner"/> that are the text.</param>
+    public void SetCommandText(IMemoryOwner<char> owner, int length)
+    {
+        Debug.Assert(WrappingBatch is null);
+
+        try
+        {
+            ThrowIfNotIdleForTextChange();
+            _ = owner.Memory.Slice(0, length); // validates length
+        }
+        catch
+        {
+            owner.Dispose();
+            throw;
+        }
+
+        ReleaseOwnedText();
+        _ownedText = owner;
+        _ownedTextLength = length;
+        _commandText = null;
+
+        ResetPreparation();
+    }
+
+    /// <summary>PROTOTYPE: the command text without forcing a string.</summary>
+    internal ReadOnlyMemory<char> CommandTextMemory
+        => _ownedText is not null ? _ownedText.Memory.Slice(0, _ownedTextLength) : CommandText.AsMemory();
+
+    string BuildCommandText()
+    {
+        if ((_ownedText ?? _ownedTextInUse) is { } owner)
+            return new string(owner.Memory.Span.Slice(0, _ownedTextLength));
+
+        ThrowHelper.ThrowObjectDisposedException(typeof(NpgsqlCommand).FullName);
+        return null;
+    }
+
+    void ThrowIfNotIdleForTextChange()
+    {
+        switch (State)
+        {
+            case CommandState.Idle:
+                break;
+            case CommandState.Disposed:
+                ThrowHelper.ThrowObjectDisposedException(typeof(NpgsqlCommand).FullName);
+                break;
+            case CommandState.InProgress:
+            default:
+                ThrowHelper.ThrowInvalidOperationException("An open data reader exists for this command.");
+                break;
+        }
+    }
+
+    void ReleaseOwnedText()
+    {
+        if (_ownedText is not { } owner)
+            return;
+
+        foreach (var batchCommand in InternalBatchCommands)
+            batchCommand.ClearFinalCommandTextMemory();
+        _ownedText = null;
+        owner.Dispose();
+    }
+
+    /// <summary>
+    /// PROTOTYPE: called by the reader once it no longer needs this command. Releases text whose release had to wait.
+    /// </summary>
+    /// <param name="pendingSend">
+    /// The send, if it's still running. That only happens when the connection broke, because the reader waits for it otherwise.
+    /// </param>
+    internal void OnReaderClosed(Task? pendingSend)
+    {
+        if (pendingSend is not null && _ownedText is not null)
+        {
+            // The command is still alive and may get new text at any time, so detach the memory from it. This builds a string,
+            // but only when the connection broke in the middle of sending.
+            _commandText ??= BuildCommandText();
+            _ownedTextInUse = _ownedText;
+            _ownedText = null;
+        }
+
+        if (_ownedTextInUse is not { } owner)
+            return;
+
+        _ownedTextInUse = null;
+        if (pendingSend is null)
+            owner.Dispose();
+        else
+            _ = pendingSend.ContinueWith(static (_, o) => ((IDisposable)o!).Dispose(), owner,
+                CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
 
     string GetBatchFullCommandText()
@@ -893,10 +992,10 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
     internal void ProcessRawQuery(SqlQueryParser? parser, bool standardConformingStrings, NpgsqlBatchCommand? batchCommand)
     {
         var (commandText, commandType, parameters) = batchCommand is null
-            ? (CommandText, CommandType, _parameters)
-            : (batchCommand.CommandText, batchCommand.CommandType, batchCommand._parameters);
+            ? (CommandTextMemory, CommandType, _parameters)
+            : (batchCommand.CommandText.AsMemory(), batchCommand.CommandType, batchCommand._parameters);
 
-        if (string.IsNullOrEmpty(commandText))
+        if (commandText.IsEmpty)
             ThrowHelper.ThrowInvalidOperationException("CommandText property has not been initialized");
 
         switch (commandType)
@@ -911,7 +1010,7 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
                 if (batchCommand is null)
                 {
                     batchCommand = TruncateStatementsToOne();
-                    batchCommand.FinalCommandText = CommandText;
+                    batchCommand.SetFinalCommandText(CommandTextMemory);
                     if (parameters is not null)
                     {
                         batchCommand.PositionalParameters = parameters.InternalList;
@@ -982,7 +1081,7 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
         case CommandType.StoredProcedure:
             var sqlBuilder = new StringBuilder()
                 .Append(EnableStoredProcedureCompatMode ? "SELECT * FROM " : "CALL ")
-                .Append(commandText)
+                .Append(commandText.Span)
                 .Append('(');
 
             var isFirstParam = true;
@@ -1079,7 +1178,7 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
                 batchCommand = InternalBatchCommands[i];
                 var pStatement = batchCommand.PreparedStatement;
 
-                Debug.Assert(batchCommand.FinalCommandText is not null);
+                Debug.Assert(batchCommand.HasFinalCommandText);
 
                 if (pStatement == null || batchCommand.IsPreparing)
                 {
@@ -1090,7 +1189,7 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
                     if (pStatement?.StatementBeingReplaced != null)
                         await connector.WriteClose(StatementOrPortal.Statement, pStatement.StatementBeingReplaced.Name!, async, cancellationToken).ConfigureAwait(false);
 
-                    await connector.WriteParse(batchCommand.FinalCommandText, batchCommand.StatementName,
+                    await connector.WriteParse(batchCommand.FinalCommandTextMemory, batchCommand.StatementName,
                         batchCommand.CurrentParametersReadOnly, async, cancellationToken).ConfigureAwait(false);
 
                     await connector.WriteBind(
@@ -1142,7 +1241,7 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
 
                 pStatement?.RefreshLastUsed();
 
-                Debug.Assert(batchCommand.FinalCommandText is not null);
+                Debug.Assert(batchCommand.HasFinalCommandText);
 
                 if (pStatement != null && !batchCommand.IsPreparing)
                 {
@@ -1155,7 +1254,7 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
                 if (pStatement?.StatementBeingReplaced != null)
                     await connector.WriteClose(StatementOrPortal.Statement, pStatement.StatementBeingReplaced.Name!, async, cancellationToken).ConfigureAwait(false);
 
-                await connector.WriteParse(batchCommand.FinalCommandText, batchCommand.StatementName,
+                await connector.WriteParse(batchCommand.FinalCommandTextMemory, batchCommand.StatementName,
                     batchCommand.CurrentParametersReadOnly,
                     async, cancellationToken).ConfigureAwait(false);
                 await connector.WriteDescribe(StatementOrPortal.Statement, batchCommand.StatementName, async, cancellationToken).ConfigureAwait(false);
@@ -1181,7 +1280,7 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
 
             var batchCommand = InternalBatchCommands[i];
 
-            await connector.WriteParse(batchCommand.FinalCommandText!, [], NpgsqlBatchCommand.EmptyParameters, async, cancellationToken).ConfigureAwait(false);
+            await connector.WriteParse(batchCommand.FinalCommandTextMemory, [], NpgsqlBatchCommand.EmptyParameters, async, cancellationToken).ConfigureAwait(false);
             await connector.WriteDescribe(StatementOrPortal.Statement, [], async, cancellationToken).ConfigureAwait(false);
         }
 
@@ -1210,7 +1309,7 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
             if (statementToClose != null)
                 await connector.WriteClose(StatementOrPortal.Statement, statementToClose.Name!, async, cancellationToken).ConfigureAwait(false);
 
-            await connector.WriteParse(batchCommand.FinalCommandText!, pStatement.Name!, batchCommand.CurrentParametersReadOnly, async,
+            await connector.WriteParse(batchCommand.FinalCommandTextMemory, pStatement.Name!, batchCommand.CurrentParametersReadOnly, async,
                 cancellationToken).ConfigureAwait(false);
             await connector.WriteDescribe(StatementOrPortal.Statement, pStatement.Name!, async, cancellationToken).ConfigureAwait(false);
         }
@@ -1527,7 +1626,7 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
                             LogExecutingCompleted(connector, executing: true);
                     }
 
-                    NpgsqlEventSource.Log.CommandStart(CommandText);
+                    NpgsqlEventSource.Log.CommandStart(NpgsqlSqlEventSource.Log.IsEnabled() ? CommandText : string.Empty); // PROTOTYPE: only build the SQL string if the SQL EventSource is listening
                     startTimestamp = connector.DataSource.MetricsReporter.ReportCommandStart();
                     TraceCommandStart(connector.DataSource.Configuration.TracingOptions, fullyPrepared);
                     TraceCommandEnrich(connector);
@@ -1713,6 +1812,13 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
     {
         ResetTransaction();
 
+        // PROTOTYPE: with a reader open the SQL may still be being sent, so the reader releases it when it's done.
+        if (State == CommandState.InProgress && _ownedText is not null)
+        {
+            _ownedTextInUse = _ownedText;
+            _ownedText = null;
+        }
+
         State = CommandState.Disposed;
 
         if (IsCacheable && InternalConnection is not null && InternalConnection.CachedCommand is null)
@@ -1723,12 +1829,17 @@ GROUP BY pg_proc.proargnames, pg_proc.proargtypes, pg_proc.proallargtypes, pg_pr
         }
 
         IsCacheable = false;
+
+        // PROTOTYPE: doesn't build a string first; that would cost the allocation this avoids. Reading CommandText after this
+        // throws if it was never read before.
+        ReleaseOwnedText();
     }
 
     internal void Reset()
     {
         // TODO: Optimize NpgsqlParameterCollection to recycle NpgsqlParameter instances as well
         // TODO: Statements isn't cleared/recycled, leaving this for now, since it'll be replaced by the new batching API
+        ReleaseOwnedText();
         _commandText = string.Empty;
         CommandType = CommandType.Text;
         // Can be null if it's owned by batch

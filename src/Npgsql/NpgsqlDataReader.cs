@@ -1185,6 +1185,7 @@ public sealed class NpgsqlDataReader : DbDataReader, IDbColumnSchemaGenerator
         Connector.CurrentReader = null;
         if (_commandLogger.IsEnabled(LogLevel.Information))
             Command.LogExecutingCompleted(Connector, executing: false);
+        Command.OnReaderClosed(_sendTask is { IsCompleted: false } ? _sendTask : null); // PROTOTYPE: may release its SQL
         NpgsqlEventSource.Log.CommandStop();
         Connector.DataSource.MetricsReporter.ReportCommandStop(_startTimestamp);
         Connector.EndUserAction();

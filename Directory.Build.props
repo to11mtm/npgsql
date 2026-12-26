@@ -3,6 +3,9 @@
     <VersionPrefix>10.0.3</VersionPrefix>
     <LangVersion>latest</LangVersion>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- PROTOTYPE ONLY: v10.0.3 pins build-time-only packages (Scriban in the source generator, SourceLink's Git tasks)
+         that NuGet audit now flags. Keep the warnings visible but don't fail the local build on them. -->
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1902;NU1903;NU1904</WarningsNotAsErrors>
     <Nullable>enable</Nullable>
     <AnalysisLevel>latest</AnalysisLevel>
     <SuppressNETCoreSdkPreviewMessage>true</SuppressNETCoreSdkPreviewMessage>

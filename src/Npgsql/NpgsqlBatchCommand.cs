@@ -123,7 +123,42 @@ public sealed class NpgsqlBatchCommand : DbBatchCommand
     /// The SQL as it will be sent to PostgreSQL, after any rewriting performed by Npgsql (e.g. named to positional parameter
     /// placeholders).
     /// </summary>
-    internal string? FinalCommandText { get; set; }
+    internal string? FinalCommandText
+    {
+        // PROTOTYPE: may be backed by memory (a slice of the owning command's owned text) instead of a string,
+        // in which case the string is only built if something reads it (logging, auto-prepare lookups, ...).
+        get => _finalCommandText ??= _finalCommandTextMemory is { } memory ? new string(memory.Span) : null;
+        set
+        {
+            _finalCommandText = value;
+            _finalCommandTextMemory = null;
+        }
+    }
+
+    string? _finalCommandText;
+    ReadOnlyMemory<char>? _finalCommandTextMemory;
+
+    /// <summary>PROTOTYPE: the final SQL without forcing a string.</summary>
+    internal ReadOnlyMemory<char> FinalCommandTextMemory
+        => _finalCommandText is not null ? _finalCommandText.AsMemory() : _finalCommandTextMemory.GetValueOrDefault();
+
+    internal bool HasFinalCommandText => _finalCommandText is not null || _finalCommandTextMemory is not null;
+
+    /// <summary>PROTOTYPE: sets the final SQL from memory that stays valid until the owning command's text changes.</summary>
+    internal void SetFinalCommandText(ReadOnlyMemory<char> text)
+    {
+        // Text that came from a string stays that string, so logging doesn't build another one.
+        _finalCommandText = System.Runtime.InteropServices.MemoryMarshal.TryGetString(text, out var s, out var start, out var length)
+            && start == 0 && length == s.Length ? s : null;
+        _finalCommandTextMemory = _finalCommandText is null ? text : null;
+    }
+
+    /// <summary>PROTOTYPE: drops a memory-backed final SQL (its buffer is about to be returned to the pool).</summary>
+    internal void ClearFinalCommandTextMemory()
+    {
+        if (_finalCommandText is null)
+            _finalCommandTextMemory = null;
+    }
 
     /// <summary>
     /// The list of parameters, ordered positionally, as it will be sent to PostgreSQL.
